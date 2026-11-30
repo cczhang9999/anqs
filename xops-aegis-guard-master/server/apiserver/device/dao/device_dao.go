@@ -14,36 +14,92 @@ import (
 
 func IsNotFound(err error) bool { return errors.Is(err, gorm.ErrRecordNotFound) }
 
-func Upsert(device *model.Device) error {
-	var existing model.Device
-	orm := db.GetOrm()
-	err := orm.Where("provider = ? AND account_type = ? AND aliyun_uuid = ?", device.Provider, device.AccountType, device.AliyunUUID).First(&existing).Error
-	if err == gorm.ErrRecordNotFound {
-		return orm.Create(device).Error
+// Upsert 同步云端设备。只有首次出现的来源、账号类型和 UUID 才会检查重复记录。
+func Upsert(device *model.Device, assignNew func(*model.Device)) error {
+	return db.GetOrm().Transaction(func(tx *gorm.DB) error {
+		var existing model.Device
+		err := tx.Unscoped().
+			Where("provider = ? AND account_type = ? AND aliyun_uuid = ?", device.Provider, device.AccountType, device.AliyunUUID).
+			First(&existing).Error
+		switch {
+		case err == nil:
+			// 已软删除的旧 UUID 再次被云端返回时，保持软删除状态。
+			if existing.DeletedAt.Valid {
+				return nil
+			}
+			return tx.Model(&existing).Updates(deviceUpdates(device)).Error
+		case !IsNotFound(err):
+			return err
+		}
+
+		assignNew(device)
+		duplicates, err := findDuplicateDeviceIDs(tx, device)
+		if err != nil {
+			return err
+		}
+		if err := tx.Create(device).Error; err != nil {
+			return err
+		}
+		if len(duplicates) == 0 {
+			return nil
+		}
+		// 新设备入库后先迁移旧告警，再软删除旧设备。任一步失败时一起回滚。
+		if err := tx.Table("security_alerts").Where("device_id IN ?", duplicates).Update("device_id", device.ID).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&model.Device{}, duplicates).Error
+	})
+}
+
+func findDuplicateDeviceIDs(tx *gorm.DB, device *model.Device) ([]uint, error) {
+	ip := strings.TrimSpace(device.PrivateIP)
+	if ip == "" || (strings.TrimSpace(device.InstanceID) == "" && strings.TrimSpace(device.InstanceName) == "") {
+		return nil, nil
 	}
-	if err != nil {
-		return err
+	var candidates []model.Device
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Select("id", "provider", "department_id", "private_ip", "instance_id", "instance_name").
+		Where("deleted_at IS NULL AND provider = ? AND private_ip = ? AND department_id = ?", device.Provider, ip, device.DepartmentID).
+		Find(&candidates).Error; err != nil {
+		return nil, err
 	}
+	var ids []uint
+	for _, candidate := range candidates {
+		if sameMachine(candidate, *device) {
+			ids = append(ids, candidate.ID)
+		}
+	}
+	return ids, nil
+}
+
+func deviceUpdates(device *model.Device) map[string]interface{} {
 	updates := map[string]interface{}{
 		"instance_id": device.InstanceID,
 		"private_ip":  device.PrivateIP,
 		"os_name":     device.OSName,
 	}
-	// Security Center can intermittently omit InstanceName from an asset
-	// snapshot. Do not erase a name already learned from an earlier sync.
+	// 安骑士有时会在资产快照中漏掉实例名称；不要因此清除之前同步到的名称。
 	if strings.TrimSpace(device.InstanceName) != "" {
 		updates["instance_name"] = device.InstanceName
 	}
-	return orm.Model(&existing).Updates(updates).Error
+	return updates
+}
+
+func sameMachine(left, right model.Device) bool {
+	leftIP, rightIP := strings.TrimSpace(left.PrivateIP), strings.TrimSpace(right.PrivateIP)
+	if left.Provider != right.Provider || left.DepartmentID != right.DepartmentID || leftIP == "" || leftIP != rightIP {
+		return false
+	}
+	leftID, rightID := strings.TrimSpace(left.InstanceID), strings.TrimSpace(right.InstanceID)
+	leftName, rightName := strings.TrimSpace(left.InstanceName), strings.TrimSpace(right.InstanceName)
+	return (leftID != "" && leftID == rightID) || (leftName != "" && leftName == rightName)
 }
 
 func List(limit, offset int, keyword, ip string, departmentID *uint, source string) ([]model.Device, int64, error) {
 	query := db.GetOrm().Model(&model.Device{})
 	if keyword != "" {
 		like := "%" + keyword + "%"
-		// The UI's keyword field is for host / instance names. Keep IPs in the
-		// dedicated IP filter and avoid matching internal IDs or cloud UUIDs,
-		// which can otherwise return hosts whose displayed name is unrelated.
+		// 界面的关键词用于搜索主机名或实例名；IP 使用单独的筛选条件，避免匹配内部 ID 或云端 UUID 后返回名称无关的主机。
 		query = query.Where("instance_name LIKE ?", like)
 	}
 	if ip != "" {
@@ -168,8 +224,7 @@ func Find(accountType, uuid, instanceID, name, privateIP string) (*model.Device,
 		args = append(args, item.value)
 	}
 	if len(conditions) > 0 {
-		// Find does not emit GORM's noisy record-not-found error log for normal
-		// best-effort association misses.
+		// Find 在尽力关联未命中时不会像 First 一样输出大量“记录不存在”日志。
 		query := db.GetOrm().Where("provider = ? AND account_type = ? AND ("+strings.Join(conditions, " OR ")+")", args...)
 		if err := query.Limit(1).Find(&row).Error; err == nil && row.ID != 0 {
 			return &row, nil

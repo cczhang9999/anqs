@@ -227,26 +227,6 @@ func Execute(req *val.ExecuteRuleReq) (*val.ExecuteResp, error) {
 	return &val.ExecuteResp{Assigned: assigned, Cleared: cleared}, nil
 }
 
-// NewDeviceAssigner 预加载分组规则，供同步事务为首次入库的设备判定部门。
-func NewDeviceAssigner() (func(*devicemodel.Device), error) {
-	rules, err := compileRules()
-	if err != nil {
-		return nil, err
-	}
-	return func(device *devicemodel.Device) {
-		rule := firstMatchingRule(rules, strings.TrimSpace(device.InstanceName), device.PrivateIP)
-		if rule == nil {
-			return
-		}
-		assignedAt := time.Now()
-		device.DepartmentID = rule.DepartmentID
-		device.AssignSource = devicemodel.AssignSourceRule
-		device.AssignRuleID = rule.ID
-		device.AssignRuleName = rule.Name
-		device.AssignedAt = &assignedAt
-	}, nil
-}
-
 // AssignUnassigned 在设备同步后为尚未分配的主机应用规则。
 func AssignUnassigned() error {
 	devices, err := devicedao.ListUnassigned()

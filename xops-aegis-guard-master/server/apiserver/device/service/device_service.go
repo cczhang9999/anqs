@@ -181,20 +181,13 @@ func Sync() error {
 	if err != nil {
 		return err
 	}
-	var assignNew func(*model.Device)
-	if len(devices) > 0 {
-		assignNew, err = groupruleservice.NewDeviceAssigner()
-		if err != nil {
-			return fmt.Errorf("load group rules before device sync: %w", err)
-		}
-	}
 	for _, item := range devices {
 		row := &model.Device{Provider: "aliyun"}
 		if err := copier.Copy(row, &item); err != nil {
 			return err
 		}
 		row.AliyunUUID = item.UUID
-		if err := dao.Upsert(row, assignNew); err != nil {
+		if err := dao.Upsert(row); err != nil {
 			return err
 		}
 	}

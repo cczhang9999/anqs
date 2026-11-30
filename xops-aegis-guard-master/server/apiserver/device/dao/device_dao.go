@@ -15,7 +15,7 @@ import (
 func IsNotFound(err error) bool { return errors.Is(err, gorm.ErrRecordNotFound) }
 
 // Upsert 同步云端设备。只有首次出现的来源、账号类型和 UUID 才会检查重复记录。
-func Upsert(device *model.Device, assignNew func(*model.Device)) error {
+func Upsert(device *model.Device) error {
 	return db.GetOrm().Transaction(func(tx *gorm.DB) error {
 		var existing model.Device
 		err := tx.Unscoped().
@@ -32,7 +32,6 @@ func Upsert(device *model.Device, assignNew func(*model.Device)) error {
 			return err
 		}
 
-		assignNew(device)
 		duplicates, err := findDuplicateDeviceIDs(tx, device)
 		if err != nil {
 			return err
@@ -58,8 +57,8 @@ func findDuplicateDeviceIDs(tx *gorm.DB, device *model.Device) ([]uint, error) {
 	}
 	var candidates []model.Device
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-		Select("id", "provider", "department_id", "private_ip", "instance_id", "instance_name").
-		Where("deleted_at IS NULL AND provider = ? AND private_ip = ? AND department_id = ?", device.Provider, ip, device.DepartmentID).
+		Select("id", "provider", "private_ip", "instance_id", "instance_name").
+		Where("deleted_at IS NULL AND provider = ? AND private_ip = ?", device.Provider, ip).
 		Find(&candidates).Error; err != nil {
 		return nil, err
 	}
@@ -87,7 +86,7 @@ func deviceUpdates(device *model.Device) map[string]interface{} {
 
 func sameMachine(left, right model.Device) bool {
 	leftIP, rightIP := strings.TrimSpace(left.PrivateIP), strings.TrimSpace(right.PrivateIP)
-	if left.Provider != right.Provider || left.DepartmentID != right.DepartmentID || leftIP == "" || leftIP != rightIP {
+	if left.Provider != right.Provider || leftIP == "" || leftIP != rightIP {
 		return false
 	}
 	leftID, rightID := strings.TrimSpace(left.InstanceID), strings.TrimSpace(right.InstanceID)

@@ -53,7 +53,10 @@ func Init(clients *aliyun.Clients, masker *desensitize.Masker, notifiers ...*rob
 	if len(notifiers) > 0 {
 		notifier = notifiers[0]
 	}
-	instance = &Service{clients: clients, masker: masker, cursor: redisstore.New(), notifier: notifier}
+	instance = &Service{clients: clients, masker: masker, cursor: redisstore.New()}
+	if notifier != nil {
+		instance.notifier = notifier
+	}
 	deviceservice.Init(clients)
 }
 
@@ -317,6 +320,7 @@ func Confirm(req *alertval.ConfirmAlertReq) (*alertval.AlertDetailResp, error) {
 	}
 	sanitizeAlertRow(row)
 	if len(changed) == 0 {
+		logger.Infof("alert confirmation produced no new occurrence: alert_id=%d occurrence_id=%d status=%s confirmed_count=%d pending_count=%d; notification skipped", req.ID, req.OccurrenceID, row.Status, row.ConfirmedCount, row.PendingCount)
 		// 没有新的明细被确认：可能是重复提交，也可能是旧数据导致
 		// aggregate 状态与 occurrence 不一致。尝试刷新一次汇总，让
 		// 前端状态正确；若修复后仍是 confirmed，则给出友好的未发送原因。
@@ -334,9 +338,11 @@ func Confirm(req *alertval.ConfirmAlertReq) (*alertval.AlertDetailResp, error) {
 	}
 	resp := toAlertDetailResp(row)
 	if instance == nil {
+		logger.Warnf("alert confirmation notification skipped: alert_id=%d reason=notification service is not initialized", row.ID)
 		resp.NotificationError = "告警通知服务未初始化"
 		return resp, nil
 	}
+	logger.Infof("alert confirmation notification dispatch: alert_id=%d occurrence_id=%d changed_occurrences=%d", row.ID, req.OccurrenceID, len(changed))
 	sent, notifyErr := instance.notifyConfirmedMessage(row, by, note, confirmedAt)
 	resp.NotificationSent = sent
 	if notifyErr != nil {
@@ -899,48 +905,74 @@ func (s *Service) notifyCollected(row *alertmodel.SecurityAlert, result alertdao
 
 func (s *Service) notifyMessage(row *alertmodel.SecurityAlert, by, note string, confirmedAt *time.Time) error {
 	if s == nil || s.notifier == nil || row == nil {
+		if row != nil {
+			logger.Warnf("alert notification skipped: alert_id=%d reason=notification service is unavailable", row.ID)
+		}
 		return fmt.Errorf("通知服务不可用")
 	}
 	if !s.notifier.Enabled() {
+		logger.Warnf("alert notification skipped: alert_id=%d reason=robot notifications are disabled", row.ID)
 		return fmt.Errorf("机器人通知未启用")
+	}
+	// Cloud SIEM 事件可能同时涉及多台主机。按分组系统把主机拆到各自部门后，
+	// 每个部门群只收到本部门主机的内容；只涉及一个部门时保持原有单条发送。
+	if routes := s.incidentRoutes(row); len(routes) > 1 {
+		return s.notifyIncidentRoutes(row, routes, by, note, confirmedAt)
 	}
 	device := s.notificationDevice(row)
 	message := s.alertGroupMessage(row, device, by, note, confirmedAt)
-	robotID := 0
-	dutyUser := ""
 	departmentID := uint(0)
+	deviceID := uint(0)
 	if device != nil {
 		departmentID = device.DepartmentID
+		deviceID = device.ID
 	}
+	robotID, dutyUser, err := resolveNotifyTarget(row.ID, deviceID, departmentID)
+	if err != nil {
+		return err
+	}
+	route := "department"
 	if departmentID == 0 {
-		var err error
-		robotID, err = departmentdao.GetFallbackRobotID()
-		if err != nil {
-			return fmt.Errorf("读取未分组默认告警群失败：%w", err)
-		}
-		if robotID == 0 {
-			return fmt.Errorf("告警未关联设备或部门，请在“部门告警群配置”中设置未分组告警默认群")
-		}
-	} else {
-		department, err := departmentdao.Get(departmentID)
-		if err != nil {
-			return fmt.Errorf("读取部门告警群配置失败：%w", err)
-		}
-		if department == nil || !department.Enabled {
-			return fmt.Errorf("所属部门的告警群未启用")
-		}
-		if department.RobotID == 0 {
-			return fmt.Errorf("所属部门尚未配置告警群")
-		}
-		robotID = department.RobotID
-		dutyUser = strings.TrimSpace(string(department.DutyUserID))
+		route = "fallback"
 	}
+	logger.Infof("routing alert notification: alert_id=%d alert_type=%s device_id=%d department_id=%d route=%s im_id=%d", row.ID, row.AlertType, deviceID, departmentID, route, robotID)
 	message = appendDutyMention(message, dutyUser)
 	if err := s.notifier.Notify(context.Background(), robotID, message); err != nil {
 		logger.Warnf("send alert notification failed: alert_id=%d department_id=%d error=%v", row.ID, departmentID, err)
 		return fmt.Errorf("发送告警群消息失败：%w", err)
 	}
 	return nil
+}
+
+// resolveNotifyTarget 返回部门（departmentID 为 0 时为未分组默认群）对应的机器人
+// ID 和需要艾特的值班人员。
+func resolveNotifyTarget(alertID, deviceID, departmentID uint) (robotID int, dutyUser string, err error) {
+	if departmentID == 0 {
+		robotID, err = departmentdao.GetFallbackRobotID()
+		if err != nil {
+			logger.Errorf("resolve fallback alert group failed: alert_id=%d error=%v", alertID, err)
+			return 0, "", fmt.Errorf("读取未分组默认告警群失败：%w", err)
+		}
+		if robotID == 0 {
+			logger.Warnf("alert notification skipped: alert_id=%d reason=no associated device or fallback group is configured", alertID)
+			return 0, "", fmt.Errorf("告警未关联设备或部门，请在“部门告警群配置”中设置未分组告警默认群")
+		}
+		return robotID, "", nil
+	}
+	department, err := departmentdao.Get(departmentID)
+	if err != nil {
+		logger.Errorf("resolve department alert group failed: alert_id=%d device_id=%d department_id=%d error=%v", alertID, deviceID, departmentID, err)
+		return 0, "", fmt.Errorf("读取部门告警群配置失败：%w", err)
+	}
+	if department == nil || !department.Enabled {
+		logger.Warnf("alert notification skipped: alert_id=%d department_id=%d reason=department alert group is disabled or missing", alertID, departmentID)
+		return 0, "", fmt.Errorf("所属部门的告警群未启用")
+	}
+	if department.RobotID == 0 {
+		logger.Warnf("alert notification skipped: alert_id=%d department_id=%d reason=no alert group is configured", alertID, departmentID)
+		return 0, "", fmt.Errorf("所属部门尚未配置告警群")
+	}
+	return department.RobotID, strings.TrimSpace(string(department.DutyUserID)), nil
 }
 
 func (s *Service) notifyConfirmedMessage(row *alertmodel.SecurityAlert, by, note string, confirmedAt time.Time) (bool, error) {
@@ -1033,6 +1065,30 @@ func findIncidentDevice(item aliyun.Incident, payload map[string]any) *devicemod
 		findIncidentValue(payload, "intranetIp", "IntranetIp", "private_ip", "PrivateIP", "host_ip", "HostIp", "dest_ip", "DestIp")); device != nil {
 		return device
 	}
+	// 同账号类型的查询均未命中时，再跨账号类型按实例名匹配。
+	// 只有实例名精确匹配且结果唯一时才关联，跨账号仅凭 IP 匹配不安全。
+	names := []string{findIncidentValue(payload, "instanceName", "InstanceName", "instance_name")}
+	for _, asset := range item.Assets {
+		names = append(names, incidentAssetDeviceValues(asset).instanceName)
+	}
+	var match *devicemodel.Device
+	for _, name := range names {
+		device, err := devicedao.FindUniqueAliyunDeviceByName(name)
+		if err != nil {
+			if !devicedao.IsNotFound(err) {
+				logger.Warnf("cross-account-type device lookup failed: error=%v", err)
+				return nil
+			}
+			continue
+		}
+		if match != nil && match.ID != device.ID {
+			return nil
+		}
+		match = device
+	}
+	if match != nil {
+		return match
+	}
 	return nil
 }
 
@@ -1108,7 +1164,7 @@ func incidentAssetDeviceValues(asset map[string]any) incidentDeviceValues {
 }
 
 func findDeviceByValues(accountType, uuid, instanceID, instanceName, privateIP string) *devicemodel.Device {
-	device, _ := devicedao.Find(accountType, uuid, instanceID, instanceName, privateIP)
+	device, _ := devicedao.FindInAccount(accountType, uuid, instanceID, instanceName, privateIP)
 	return device
 }
 
@@ -1543,7 +1599,7 @@ func buildSuspiciousAlertMessage(item aliyun.SuspEvent, payload map[string]any, 
 			title:      item.Title,
 			severity:   coreSeverityText(normalizeSuspiciousSeverity(item.Level)),
 			providerID: firstNonEmptyMessage(item.ProviderID, item.UniqueInfo),
-			alertTime:  item.OccurrenceTime,
+			alertTime:  firstNonEmptyMessage(item.LastTime, item.OccurrenceTime),
 			assetName:  item.InstanceName,
 			privateIP:  item.PrivateIP,
 		}, payload, nil, device)
@@ -1739,7 +1795,8 @@ func buildIncidentAlertMessage(item aliyun.Incident, payload map[string]any, dev
 	writeMarkdownField(&b, "📑 告警名称", item.Title)
 	writeMarkdownField(&b, "🆔 告警编号", item.ProviderID)
 	writeMarkdownField(&b, "🚨 告警等级", coreSeverityText(normalizeIncidentSeverity(item.Level)))
-	writeMarkdownField(&b, "⏱ 告警时间", formatMessageTime(item.CreateTime))
+	// 告警时间展示事件的最近更新时间；上游没有更新时间时才回退到创建时间。
+	writeMarkdownField(&b, "⏱ 告警时间", formatMessageTime(incidentAlertTime(item)))
 	writeMarkdownField(&b, "☁ 告警来源", accountEditionText(item.AccountType))
 	b.WriteString("\n**🏷 内容：**")
 	lines := incidentContentLines(payload)
@@ -1750,7 +1807,16 @@ func buildIncidentAlertMessage(item aliyun.Incident, payload map[string]any, dev
 			fallback = append(fallback, "资产："+messageValue(device.InstanceName))
 		}
 		if device.PrivateIP != "" && !hasIncidentLine(lines, "ip：") {
-			fallback = append(fallback, "ip："+messageValue(device.PrivateIP))
+			if !hasIncidentLine(lines, "资产：") {
+				fallback = append(fallback, "ip："+messageValue(device.PrivateIP))
+			} else {
+				for i, line := range lines {
+					if device.InstanceName != "" && line == "资产："+messageValue(device.InstanceName) {
+						lines = append(lines[:i+1], append([]string{"ip：" + messageValue(device.PrivateIP)}, lines[i+1:]...)...)
+						break
+					}
+				}
+			}
 		}
 		lines = append(fallback, lines...)
 	}
@@ -1914,6 +1980,12 @@ func (s *Service) alertGroupMessage(row *alertmodel.SecurityAlert, device *devic
 		message, _ := s.masker.Apply(loginGroupMessage(row, device, by, note, confirmedAt)).(string)
 		return message
 	}
+	if row.AlertType == "custom_incident" && row.LastProviderTime != nil {
+		// 历史快照里的告警时间可能还是事件创建时间，发送时统一换成最近更新时间。
+		refreshed := *row
+		refreshed.LastMessage = withLatestIncidentTime(row.LastMessage, *row.LastProviderTime)
+		row = &refreshed
+	}
 	if confirmedAt == nil {
 		return row.LastMessage
 	}
@@ -2061,10 +2133,6 @@ func formatMessageTime(value any) string {
 func incidentContentLines(payload map[string]any) []string {
 	lines := make([]string, 0)
 	alertDetails := mapSlice(payload["AlertDetails"])
-	for _, alert := range alertDetails {
-		lines = append(lines, incidentAlertContentLines(alert)...)
-	}
-	detailLineCount := len(lines)
 	for _, asset := range mapSlice(payload["Assets"]) {
 		assetName := incidentAssetName(asset)
 		privateIP := incidentHostIP(asset)
@@ -2078,6 +2146,12 @@ func incidentContentLines(payload map[string]any) []string {
 		if command != "" {
 			lines = append(lines, "命令："+messageValue(command))
 		}
+	}
+	detailLineCount := 0
+	for _, alert := range alertDetails {
+		detail := incidentAlertContentLines(alert)
+		detailLineCount += len(detail)
+		lines = append(lines, detail...)
 	}
 	if detailLineCount == 0 {
 		for _, key := range []string{"Content", "Description", "IncidentDescription", "Desc"} {
@@ -2098,10 +2172,12 @@ func incidentContentLines(payload map[string]any) []string {
 	return uniqueIncidentLines(lines)
 }
 
-func incidentAlertContentLines(alert map[string]any) []string {
-	// Cloud SIEM returns AlertDetail, ExtendContent and EntityList as JSON
-	// strings. Decode them before extracting fields so the notification gets
-	// the actual alert content instead of an empty aggregate event.
+// incidentAlertContent flattens one Cloud SIEM alert into a single field map.
+// Cloud SIEM returns AlertDetail, ExtendContent and EntityList as JSON strings;
+// decoding them here gives callers the actual alert content instead of an empty
+// aggregate event. Later sources override earlier ones, so the concrete alert
+// wins over the generic entity list.
+func incidentAlertContent(alert map[string]any) map[string]any {
 	content := make(map[string]any, len(alert))
 	// EntityList can include the source IP as a generic entity. It must not
 	// overwrite the affected host fields supplied by the concrete alert.
@@ -2115,10 +2191,16 @@ func incidentAlertContentLines(alert map[string]any) []string {
 		mergeMap(content, standard)
 		mergeMap(content, jsonObject(standard["extend_content"]))
 	}
+	return content
+}
+
+func incidentAlertContentLines(alert map[string]any) []string {
+	// Cloud SIEM returns AlertDetail, ExtendContent and EntityList as JSON
+	// strings. Decode them before extracting fields so the notification gets
+	// the actual alert content instead of an empty aggregate event.
+	content := incidentAlertContent(alert)
 
 	lines := make([]string, 0, 12)
-	assetName := incidentAssetName(content)
-	privateIP := incidentHostIP(content)
 	username := findValue(content, "username", "user_name", "UserName")
 	command := findValue(content, "Command", "Cmdline", "CmdLine", "CommandLine", "ProcessCommandLine", "cmdline", "command_line", "dump_cmdline")
 	if command == "" {
@@ -2132,12 +2214,6 @@ func incidentAlertContentLines(alert map[string]any) []string {
 	riskReason := findValue(content, "dump_risk_reason", "risk_reason", "RiskReason")
 	dumpTime := findValue(content, "dump_time", "DumpTime")
 	description := findValue(content, "AlertDesc", "AlertDescription", "alert_description", "Description", "description")
-	if usefulIncidentValue(assetName) != "" {
-		lines = append(lines, "资产："+messageValue(assetName))
-	}
-	if usefulIncidentValue(privateIP) != "" {
-		lines = append(lines, "ip："+messageValue(privateIP))
-	}
 	if usefulIncidentValue(username) != "" {
 		lines = append(lines, "用户："+messageValue(username))
 	}

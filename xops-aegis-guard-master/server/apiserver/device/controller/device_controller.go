@@ -39,6 +39,11 @@ func GetDevices(ctx *gin.Context) {
 	httper.HandleResponse(ctx, err, val.DeviceListResp{Items: rows, Total: int64(len(rows))})
 }
 
+func GetMemberDevices(ctx *gin.Context) {
+	rows, err := service.ListByMember(middleware.TokenUserID(ctx))
+	httper.HandleResponse(ctx, err, val.DeviceListResp{Items: rows, Total: int64(len(rows))})
+}
+
 func GetSimpleDevices(ctx *gin.Context) {
 	req := &val.GetSimpleDevicesReq{}
 	req.AuthUser, _ = middleware.GetUserFromContext(ctx)
@@ -98,8 +103,8 @@ func AssignDeviceDepartment(ctx *gin.Context) {
 	if httper.BindAndCheck(ctx, req) {
 		return
 	}
-	err := service.AssignDepartment(req)
-	httper.HandleResponse(ctx, err, map[string]interface{}{"status": "assigned"})
+	pending, err := service.AssignDepartment(req)
+	httper.HandleResponse(ctx, err, map[string]interface{}{"status": "assigned", "notification_pending": pending})
 }
 
 func BatchAssignDeviceDepartment(ctx *gin.Context) {
@@ -108,8 +113,8 @@ func BatchAssignDeviceDepartment(ctx *gin.Context) {
 	if httper.BindAndCheck(ctx, req) {
 		return
 	}
-	err := service.BatchAssignDepartment(req)
-	httper.HandleResponse(ctx, err, map[string]interface{}{"status": "assigned", "count": len(req.IDs)})
+	pending, err := service.BatchAssignDepartment(req)
+	httper.HandleResponse(ctx, err, map[string]interface{}{"status": "assigned", "count": len(req.IDs), "notification_pending": pending})
 }
 
 func SyncDevices(ctx *gin.Context) {

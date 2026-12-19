@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"xops-aegis-guard/pkg/db"
+	"xops-aegis-guard/server/apiserver/assignmentnotice"
 	"xops-aegis-guard/server/apiserver/device/model"
 
 	"gorm.io/gorm"
@@ -17,7 +18,9 @@ func IsNotFound(err error) bool { return errors.Is(err, gorm.ErrRecordNotFound) 
 func Upsert(device *model.Device) error {
 	var existing model.Device
 	orm := db.GetOrm()
-	err := orm.Where("provider = ? AND account_type = ? AND aliyun_uuid = ?", device.Provider, device.AccountType, device.AliyunUUID).First(&existing).Error
+	// 唯一索引包含已软删除的行，所以这里必须连同已删除的记录一起查：设备被
+	// 同步清理后又在安骑士里出现时，恢复原记录而不是新建（否则会唯一键冲突）。
+	err := orm.Unscoped().Where("provider = ? AND account_type = ? AND aliyun_uuid = ?", device.Provider, device.AccountType, device.AliyunUUID).First(&existing).Error
 	if err == gorm.ErrRecordNotFound {
 		return orm.Create(device).Error
 	}
@@ -34,7 +37,31 @@ func Upsert(device *model.Device) error {
 	if strings.TrimSpace(device.InstanceName) != "" {
 		updates["instance_name"] = device.InstanceName
 	}
-	return orm.Model(&existing).Updates(updates).Error
+	if existing.DeletedAt.Valid {
+		updates["deleted_at"] = nil
+	}
+	return orm.Unscoped().Model(&existing).Updates(updates).Error
+}
+
+// ListByAccount 返回某个来源和账号类型下的全部（未删除）设备。
+func ListByAccount(provider, accountType string) ([]model.Device, error) {
+	var rows []model.Device
+	err := db.GetOrm().Where("provider = ? AND account_type = ?", provider, accountType).Order("id ASC").Find(&rows).Error
+	return rows, err
+}
+
+// DeleteByIDs 软删除指定设备，分批执行避免占位符过多。
+func DeleteByIDs(ids []uint) error {
+	for start := 0; start < len(ids); start += 500 {
+		end := start + 500
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := db.GetOrm().Where("id IN ?", ids[start:end]).Delete(&model.Device{}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func List(limit, offset int, keyword, ip string, departmentID *uint, source string) ([]model.Device, int64, error) {
@@ -88,6 +115,16 @@ func Stats() (total, assigned, unassigned int64, err error) {
 func All() ([]model.Device, error) {
 	var rows []model.Device
 	err := db.GetOrm().Order("id DESC").Find(&rows).Error
+	return rows, err
+}
+
+// ListByDepartments 返回这些部门下的主机，以及未分组主机。部门列表为空时不查表。
+func ListByDepartments(departmentIDs []uint) ([]model.Device, error) {
+	if len(departmentIDs) == 0 {
+		return []model.Device{}, nil
+	}
+	var rows []model.Device
+	err := db.GetOrm().Where("department_id = ? OR department_id IN ?", 0, departmentIDs).Order("id DESC").Find(&rows).Error
 	return rows, err
 }
 
@@ -147,6 +184,15 @@ func Save(row *model.Device) error { return db.GetOrm().Save(row).Error }
 func Delete(id uint) error { return db.GetOrm().Delete(&model.Device{}, id).Error }
 
 func Find(accountType, uuid, instanceID, name, privateIP string) (*model.Device, error) {
+	row, err := FindInAccount(accountType, uuid, instanceID, name, privateIP)
+	if err == nil || !IsNotFound(err) {
+		return row, err
+	}
+	return FindUniqueAliyunDeviceByName(name)
+}
+
+// FindInAccount only searches the requested account type.
+func FindInAccount(accountType, uuid, instanceID, name, privateIP string) (*model.Device, error) {
 	var row model.Device
 	conditions := make([]string, 0, 5)
 	args := []any{"aliyun", accountType}
@@ -161,11 +207,36 @@ func Find(accountType, uuid, instanceID, name, privateIP string) (*model.Device,
 		// Find does not emit GORM's noisy record-not-found error log for normal
 		// best-effort association misses.
 		query := db.GetOrm().Where("provider = ? AND account_type = ? AND ("+strings.Join(conditions, " OR ")+")", args...)
-		if err := query.Limit(1).Find(&row).Error; err == nil && row.ID != 0 {
+		// 同一个 IP 在清理前可能留有新旧两条记录：优先取最近更新的一条，
+		// 更新时间相同时再按 ID 倒序，保证结果稳定。
+		if err := query.Order("updated_at DESC, id DESC").Limit(1).Find(&row).Error; err != nil {
+			return nil, err
+		}
+		if row.ID != 0 {
 			return &row, nil
 		}
 	}
 	return nil, gorm.ErrRecordNotFound
+}
+
+var ErrAmbiguousDevice = errors.New("multiple devices match instance name")
+
+// FindUniqueAliyunDeviceByName 跨账号类型按实例名查询阿里云设备，仅在匹配结果唯一时返回。
+func FindUniqueAliyunDeviceByName(name string) (*model.Device, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var rows []model.Device
+	if err := db.GetOrm().Where("provider = ? AND instance_name = ?", "aliyun", name).Limit(2).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) > 1 {
+		return nil, ErrAmbiguousDevice
+	}
+	if len(rows) == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return &rows[0], nil
 }
 
 // SourceStats 按归属来源统计主机数，供分组规则页的统计卡使用。
@@ -183,6 +254,13 @@ func SourceStats() (rule, manual, unassigned int64, err error) {
 		return
 	}
 	return
+}
+
+// ListUnassigned 返回仍待分组的主机。
+func ListUnassigned() ([]model.Device, error) {
+	var rows []model.Device
+	err := db.GetOrm().Where("department_id = ?", 0).Order("id ASC").Find(&rows).Error
+	return rows, err
 }
 
 // ListGroupingCandidates 同时读取未分配主机及需要复核的自动/无来源归属。
@@ -216,6 +294,8 @@ func ApplyRuleAssignments(assignments []RuleAssignment, stale []model.Device, as
 	}
 	var updated, cleared int64
 	err := db.GetOrm().Transaction(func(tx *gorm.DB) error {
+		var changes []assignmentnotice.Change
+		oldDepartments := map[uint]uint{}
 		for _, device := range stale {
 			result := tx.Model(&model.Device{}).Where(map[string]interface{}{
 				"id": device.ID, "department_id": device.DepartmentID,
@@ -226,6 +306,9 @@ func ApplyRuleAssignments(assignments []RuleAssignment, stale []model.Device, as
 				return result.Error
 			}
 			cleared += result.RowsAffected
+			if result.RowsAffected > 0 {
+				oldDepartments[device.ID] = device.DepartmentID
+			}
 		}
 		for _, items := range grouped {
 			ids := make([]uint, 0, len(items))
@@ -270,9 +353,12 @@ func ApplyRuleAssignments(assignments []RuleAssignment, stale []model.Device, as
 					return result.Error
 				}
 				updated += result.RowsAffected
+				for _, id := range validIDs {
+					changes = append(changes, assignmentnotice.Change{DeviceID: id, OldDepartmentID: oldDepartments[id], NewDepartmentID: first.DepartmentID})
+				}
 			}
 		}
-		return nil
+		return assignmentnotice.Enqueue(tx, changes, "分组规则自动归属", assignedAt)
 	})
 	if err != nil {
 		return 0, 0, err
@@ -281,13 +367,41 @@ func ApplyRuleAssignments(assignments []RuleAssignment, stale []model.Device, as
 }
 
 // AssignDepartment 人工分配主机到部门；departmentID 为 0 表示交还给规则。
-func AssignDepartment(id, departmentID uint, operator string) error {
-	return db.GetOrm().Model(&model.Device{}).Where("id = ?", id).Updates(assignFields(departmentID, operator)).Error
+func AssignDepartment(id, departmentID uint, operator string) (bool, error) {
+	return BatchAssignDepartment([]uint{id}, departmentID, operator)
 }
 
-// BatchAssignDepartment 批量人工分配主机到部门。
-func BatchAssignDepartment(ids []uint, departmentID uint, operator string) error {
-	return db.GetOrm().Model(&model.Device{}).Where("id IN ?", ids).Updates(assignFields(departmentID, operator)).Error
+// BatchAssignDepartment locks the previous owners and records notification work atomically.
+func BatchAssignDepartment(ids []uint, departmentID uint, operator string) (bool, error) {
+	var notificationPending bool
+	err := db.GetOrm().Transaction(func(tx *gorm.DB) error {
+		var devices []model.Device
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id IN ?", ids).Order("id").Find(&devices).Error; err != nil {
+			return err
+		}
+		changes := make([]assignmentnotice.Change, 0, len(devices))
+		for _, d := range devices {
+			changes = append(changes, assignmentnotice.Change{DeviceID: d.ID, OldDepartmentID: d.DepartmentID, NewDepartmentID: departmentID})
+		}
+		var changedIDs []uint
+		for _, change := range changes {
+			if change.NewDepartmentID != 0 && change.OldDepartmentID != change.NewDepartmentID {
+				changedIDs = append(changedIDs, change.DeviceID)
+			}
+		}
+		if len(changedIDs) > 0 {
+			var count int64
+			if err := tx.Table("security_alerts").Where("device_id IN ? AND status <> ?", changedIDs, "confirmed").Count(&count).Error; err != nil {
+				return err
+			}
+			notificationPending = count > 0
+		}
+		if err := tx.Model(&model.Device{}).Where("id IN ?", ids).Updates(assignFields(departmentID, operator)).Error; err != nil {
+			return err
+		}
+		return assignmentnotice.Enqueue(tx, changes, operator, time.Now())
+	})
+	return notificationPending && err == nil, err
 }
 
 // assignFields 生成归属字段：部门为空时清空来源，交给下一次规则执行。

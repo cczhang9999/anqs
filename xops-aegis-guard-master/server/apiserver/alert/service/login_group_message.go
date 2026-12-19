@@ -21,8 +21,12 @@ func isLoginGroupAlert(row *alertmodel.SecurityAlert) bool {
 	if row.AlertType != "suspicious_event" && row.AlertType != "custom_incident" {
 		return false
 	}
+	// ECS uncommon-IP alerts keep their original provider message when confirmed.
+	if strings.Contains(row.Title, "非常用IP登录") || strings.Contains(row.Title, "非常用IP登陆") {
+		return false
+	}
 	return isRootLoginAlert(row.Title) || strings.Contains(row.Title, "异常登录") ||
-		strings.Contains(row.Title, "异常登陆") || strings.Contains(row.Title, "非常用IP登录")
+		strings.Contains(row.Title, "异常登陆")
 }
 
 func loginGroupMessage(row *alertmodel.SecurityAlert, device *devicemodel.Device, by, note string, confirmedAt *time.Time) string {
@@ -35,7 +39,7 @@ func loginGroupMessage(row *alertmodel.SecurityAlert, device *devicemodel.Device
 		title:      row.Title,
 		severity:   coreSeverityText(row.Severity),
 		providerID: row.ProviderAlertID,
-		alertTime:  firstNonEmptyMessage(timeText(row.FirstProviderTime), timeText(row.LastProviderTime)),
+		alertTime:  firstNonEmptyMessage(timeText(row.LastProviderTime), timeText(row.FirstProviderTime)),
 	}, payload, legacy, device)
 	if confirmedAt == nil {
 		return message
@@ -68,7 +72,7 @@ func buildLoginAlertMessage(info loginAlertInfo, payload, legacy map[string]any,
 	}
 	return strings.Join([]string{
 		loginMessageField("告警时间", loginTime(firstNonEmptyMessage(
-			value("OccurrenceTime", "OccurrenceTimeStamp", "AlertTime", "alert_time", "FirstTime", "CreateTime", "告警时间", "首次发生时间"), info.alertTime))),
+			value("LatestTimeStamp", "LastTimeStamp", "LastTimestamp", "LatestTime", "LastTime", "OccurrenceTime", "OccurrenceTimeStamp", "AlertTime", "alert_time", "UpdateTime", "FirstTime", "CreateTime", "告警时间", "首次发生时间"), info.alertTime))),
 		loginMessageField("日志时间", loginTime(value("LogTimeStamp", "log_timestamp", "LogTime", "log_time", "日志时间戳", "日志时间", "登录时间"))),
 		loginMessageField("告警名", info.title),
 		loginMessageField("事件 ID", firstNonEmptyMessage(value("SecurityEventIds", "SecurityEventID", "EventID", "event_id", "事件 ID", "事件ID"), info.providerID)),
@@ -84,8 +88,43 @@ func buildLoginAlertMessage(info loginAlertInfo, payload, legacy map[string]any,
 		loginMessageField("dst_ip", value("dst_ip", "dest_ip", "DstIp", "目标IP")),
 		loginMessageField("dst_port", value("dst_port", "dest_port", "DstPort", "目标端口")),
 		loginMessageField("src_ip", firstNonEmptyMessage(value("src_ip", "SrcIp", "登录源IP", "登录来源IP", "来源IP"), loginLocationSourceIP(payload))),
-		loginMessageField("net_connect_dir", value("net_connect_dir", "NetConnectDir", "连接方向")),
+		loginMessageField("net_connect_dir", firstNonEmptyMessage(
+			value("net_connect_dir", "NetConnectDir", "NetConnectDirection", "NetworkDirection", "connect_direction", "ConnectionDirection", "连接方向", "网络连接方向"),
+			nestedLoginValue(payload, "net_connect_dir", "NetConnectDir", "NetConnectDirection", "NetworkDirection", "connect_direction", "ConnectionDirection", "连接方向", "网络连接方向"))),
 	}, "\n")
+}
+
+func nestedLoginValue(payload map[string]any, aliases ...string) string {
+	wanted := make(map[string]struct{}, len(aliases))
+	for _, alias := range aliases {
+		wanted[strings.ToLower(strings.TrimSpace(alias))] = struct{}{}
+	}
+	var find func(any) string
+	find = func(value any) string {
+		switch item := value.(type) {
+		case map[string]any:
+			for key, child := range item {
+				if _, ok := wanted[strings.ToLower(strings.TrimSpace(key))]; ok {
+					if text := messageValue(child); !isMissingMessageValue(text) {
+						return text
+					}
+				}
+			}
+			for _, child := range item {
+				if text := find(child); text != "" {
+					return text
+				}
+			}
+		case []any:
+			for _, child := range item {
+				if text := find(child); text != "" {
+					return text
+				}
+			}
+		}
+		return ""
+	}
+	return find(payload)
 }
 
 // Keep each Cloud SIEM login's fields together. An incident may contain

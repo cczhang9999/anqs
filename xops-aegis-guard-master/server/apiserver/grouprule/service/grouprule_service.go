@@ -197,10 +197,6 @@ func Preview(req *val.PreviewRuleReq) (*val.PreviewResp, error) {
 	items := make([]val.PreviewItem, 0, limit)
 	for index := offset; index < len(plan) && len(items) < limit; index++ {
 		item := plan[index]
-		conditions, err := decodeConditions(item.rule)
-		if err != nil {
-			return nil, fmt.Errorf("解析规则 %s 的匹配条件失败: %w", item.rule.Name, err)
-		}
 		items = append(items, val.PreviewItem{
 			DeviceID:            item.device.ID,
 			InstanceName:        item.device.InstanceName,
@@ -210,7 +206,6 @@ func Preview(req *val.PreviewRuleReq) (*val.PreviewResp, error) {
 			DepartmentName:      names[item.rule.DepartmentID],
 			RuleID:              item.rule.ID,
 			RuleName:            item.rule.Name,
-			MatchConditions:     conditions,
 		})
 	}
 	return &val.PreviewResp{
@@ -225,19 +220,46 @@ func Preview(req *val.PreviewRuleReq) (*val.PreviewResp, error) {
 
 // Execute 立即执行：清理失效归属，再写入命中规则的主机归属。
 func Execute(req *val.ExecuteRuleReq) (*val.ExecuteResp, error) {
-	assigned, cleared, err := Apply()
+	assigned, cleared, err := executePlan()
 	if err != nil {
 		return nil, err
 	}
 	return &val.ExecuteResp{Assigned: assigned, Cleared: cleared}, nil
 }
 
-// Apply 执行分组计划，供设备同步和手动执行共用。
-func Apply() (int64, int64, error) {
+// AssignUnassigned 在设备同步后为尚未分配的主机应用规则。
+func AssignUnassigned() error {
+	devices, err := devicedao.ListUnassigned()
+	if err != nil || len(devices) == 0 {
+		return err
+	}
+	rules, err := compileRules()
+	if err != nil {
+		return err
+	}
+	total, plan, _ := planDevices(rules, devices)
+	assigned, _, err := applyPlan(plan, nil)
+	if err != nil {
+		return err
+	}
+	logger.Infof("automatic group rules executed: unassigned=%d matched=%d assigned=%d", total, len(plan), assigned)
+	return nil
+}
+
+func executePlan() (int64, int64, error) {
 	total, plan, stale, err := buildPlan()
 	if err != nil {
 		return 0, 0, err
 	}
+	assigned, cleared, err := applyPlan(plan, stale)
+	if err != nil {
+		return 0, 0, err
+	}
+	logger.Infof("group rules executed: unassigned=%d matched=%d assigned=%d cleared=%d", total, len(plan), assigned, cleared)
+	return assigned, cleared, nil
+}
+
+func applyPlan(plan []plannedAssignment, stale []devicemodel.Device) (int64, int64, error) {
 	assignments := make([]devicedao.RuleAssignment, 0, len(plan))
 	for _, item := range plan {
 		assignments = append(assignments, devicedao.RuleAssignment{
@@ -249,12 +271,7 @@ func Apply() (int64, int64, error) {
 			RuleName:     item.rule.Name,
 		})
 	}
-	assigned, cleared, err := devicedao.ApplyRuleAssignments(assignments, stale, time.Now())
-	if err != nil {
-		return 0, 0, err
-	}
-	logger.Infof("group rules executed: unassigned=%d matched=%d assigned=%d cleared=%d", total, len(plan), assigned, cleared)
-	return assigned, cleared, nil
+	return devicedao.ApplyRuleAssignments(assignments, stale, time.Now())
 }
 
 type compiledRule struct {
